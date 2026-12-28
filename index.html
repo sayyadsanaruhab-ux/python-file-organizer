@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>File Organizer</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; padding: 32px 16px; font: 17px/1.5 system-ui, sans-serif;
+         background: #f5f3ee; color: #1c2230; }
+  main { max-width: 600px; margin: auto; }
+  h1 { margin: 0 0 4px; font-size: 28px; line-height: 1.2; }
+  h2 { margin: 0 0 12px; font-size: 20px; }
+  p { margin: 0 0 12px; }
+  section { margin-top: 20px; padding: 20px; background: #fff;
+            border: 1px solid #d3d8e2; border-radius: 10px; }
+  label { display: block; margin-bottom: 12px; }
+  input { display: block; width: 100%; margin-top: 4px; font: inherit; }
+  button { margin: 0 8px 8px 0; padding: 10px 16px; font: inherit;
+           font-weight: 600; color: #fff; background: #8a4b12; border: 0;
+           border-radius: 6px; cursor: pointer; }
+  button:disabled { background: #6d7482; cursor: not-allowed; }
+  ul { margin: 0; padding-left: 22px; overflow-wrap: anywhere; }
+  pre { margin: 12px 0 0; overflow-x: auto; font-size: 14px; }
+  .error { color: #a32018; }
+</style>
+</head>
+<body>
+<main>
+  <h1>File Organizer</h1>
+  <div id="status" role="status">Loading Python. This can take a few seconds.</div>
+
+  <section>
+    <h2>1. Add files</h2>
+    <p>Your files are copied into this page only. Nothing is uploaded, and the
+       files on your computer are not changed.</p>
+    <label>Choose files <input id="files" type="file" multiple disabled></label>
+    <button id="sample" disabled>Use sample files</button>
+  </section>
+
+  <section>
+    <h2 id="list-title">2. Preview</h2>
+    <p id="message">Add some files first.</p>
+    <ul id="list"></ul>
+  </section>
+
+  <section>
+    <h2>3. Organize</h2>
+    <button id="organize" disabled>Organize files</button>
+    <button id="undo" disabled>Undo</button>
+    <button id="download" disabled>Download ZIP</button>
+  </section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/pyodide@314.0.8/pyodide.js"></script>
+<script>
+// Pyodide runs Python inside the browser.
+// This page uses the same functions as the command-line app: organizer.py
+const $ = (id) => document.getElementById(id);
+const FOLDER = "/work";
+const SAMPLES = ["photo.jpg", "logo.png", "resume.pdf", "notes.txt",
+                 "movie.mp4", "song.mp3", "backup.zip", "unknown.xyz"];
+let python, py;
+
+// Small helpers that call organizer.py and return JSON to the page.
+const HELPERS = `
+import json, shutil
+from pathlib import Path
+import organizer
+
+folder = Path("${FOLDER}")
+
+def clear():
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir()
+
+def preview():
+    moves = organizer.plan_moves(folder)
+    return json.dumps([f"{old.name} \u2192 {new.relative_to(folder)}"
+                       for old, new in moves])
+
+def organize():
+    return organizer.organize(folder, organizer.plan_moves(folder))
+
+def undo():
+    return organizer.undo(folder)
+
+def list_files():
+    return json.dumps([str(path.relative_to(folder))
+                       for path in sorted(folder.rglob("*"))
+                       if path.is_file() and path.name != organizer.LOG_NAME])
+
+def make_zip():
+    log = folder / organizer.LOG_NAME
+    saved = log.read_text(encoding="utf-8")
+    log.unlink()
+    shutil.make_archive("/organized", "zip", folder)
+    log.write_text(saved, encoding="utf-8")
+`;
+
+function showList(title, message, items) {
+  $("list-title").textContent = title;
+  $("message").textContent = message;
+  $("list").replaceChildren(...items.map((text) => {
+    const item = document.createElement("li");
+    item.textContent = text;
+    return item;
+  }));
+}
+
+function setButtons(organized, hasFiles = true) {
+  $("organize").disabled = organized || !hasFiles;
+  $("undo").disabled = !organized;
+  $("download").disabled = !organized;
+}
+
+function showPreview() {
+  const moves = JSON.parse(py.get("preview")());
+  showList("2. Preview", `${moves.length} file(s) will be moved.`, moves);
+  setButtons(false, moves.length > 0);
+}
+
+async function addFiles(files) {
+  py.get("clear")();
+  for (const file of files) {
+    const data = new Uint8Array(await file.arrayBuffer());
+    python.FS.writeFile(`${FOLDER}/${file.name}`, data);
+  }
+  showPreview();
+}
+
+$("files").onchange = () => addFiles($("files").files);
+$("sample").onclick = () => {
+  $("files").value = "";
+  addFiles(SAMPLES.map((name) => new File(["sample"], name)));
+};
+$("organize").onclick = () => {
+  const count = py.get("organize")();
+  showList("2. Result", `Organized ${count} file(s).`,
+           JSON.parse(py.get("list_files")()));
+  setButtons(true);
+};
+$("undo").onclick = () => { py.get("undo")(); showPreview(); };
+$("download").onclick = () => {
+  py.get("make_zip")();
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([python.FS.readFile("/organized.zip")]));
+  link.download = "organized.zip";
+  link.click();
+};
+
+async function start() {
+  try {
+    const response = await fetch("organizer.py");
+    if (!response.ok) throw new Error("organizer.py was not found");
+    const code = await response.text();
+    python = await loadPyodide();
+    python.FS.writeFile("organizer.py", code);
+    python.runPython(HELPERS);
+    py = python.globals;
+    $("files").disabled = $("sample").disabled = false;
+    $("status").textContent = "Ready. Python is running in your browser.";
+  } catch (error) {
+    $("status").textContent = "Could not start: " + error.message;
+  }
+}
+start();
+</script>
+</body>
+</html>
